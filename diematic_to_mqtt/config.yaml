@@ -1,0 +1,42 @@
+name: Diematic to MQTT
+version: "1.2.0"
+slug: diematic_to_mqtt
+description: Chaudière De Dietrich Diematic-m Delta ou Diematic 3 vers MQTT (basé sur Benoit3/Diematic_to_MQTT)
+url: https://github.com/pduparc40/Diematic_to_MQTT
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: auto
+services:
+  - mqtt:want
+options:
+  modbus_ip: ""
+  modbus_port: 20108
+  enable_circuit_a: true
+  enable_circuit_b: true
+  enable_circuit_c: true
+  regulateur: DiematicDelta
+  mqtt_topic_prefix: home/heater
+  mqtt_client_id: boiler
+  period: 10
+  time_sync: false
+  timezone: Europe/Paris
+  log_level: INFO
+schema:
+  modbus_ip: ""
+  modbus_port: port
+  enable_circuit_a: bool
+  enable_circuit_b: bool
+  enable_circuit_c: bool
+  regulateur: list(DiematicDelta|Diematic3|Diematic4)
+  mqtt_topic_prefix: str
+  mqtt_client_id: str
+  period: int(10,300)
+  time_sync: bool
+  timezone: str
+  log_level: list(DEBUG|INFO|WARNING)
+  mqtt_host: str?
+  mqtt_port: port?
+  mqtt_user: str?
+  mqtt_password: password?

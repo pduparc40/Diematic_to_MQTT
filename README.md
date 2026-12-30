@@ -1,3 +1,5 @@
+> **Fork** of [Benoit3/Diematic_to_MQTT](https://github.com/Benoit3/Diematic_to_MQTT) (MIT licence). It adds a Home Assistant add-on for the **Diematic-m Delta** regulator, read-only for now and not yet tested on a real boiler. See [diematic_to_mqtt/README.md](diematic_to_mqtt/README.md) (in French). The original code in `src/` is unchanged.
+
 <h2>Making of a MQTT interface for a De Dietrich boiler fitted with a Diematic 3 regulator</h2>
 
 The goal is to be able to control boiler's general setting with a smartphone using a MQTT client or through a domotic software.
