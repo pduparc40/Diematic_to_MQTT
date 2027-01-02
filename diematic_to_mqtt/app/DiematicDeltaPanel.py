@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 
 import logging
-import time,datetime
+import time,datetime,json,queue
+import DeltaRegisters
 from Diematic import Diematic,DDREGISTER
 
 #Registers specific to Diematic Delta / m Delta (De Dietrich and Sofrel S500 register tables)
@@ -24,15 +25,31 @@ HOT_WATER_MODES={0:'AUTO',0x50:'TEMP',0x10:'PERM'};
 
 #This class allows to read data from Diematic Delta and m Delta regulators with the help of a RS485/TCPIP converter
 #The regulator is always the bus master: it writes its registers to interfaceAddress, which acknowledges them.
-#This is a read only version (no support to update boiler settings)
+#Settings are written by changing the values that the regulator reads back from interfaceAddress, only if writeEnabled is set
 class DiematicDeltaPanel(Diematic):
 	#without any valid data during this delay (s), values are declared unavailable
 	VALIDITY_TIME=120;
 	#period (s) of the report written in the log while no data is received
 	REPORT_PERIOD=30;
+	#a setting is presented to the boiler until it sends it back, at most WRITE_ATTEMPTS times or WRITE_TIMEOUT s
+	WRITE_ATTEMPTS=5;
+	WRITE_TIMEOUT=180;
+	#delay (s) during which a confirmed setting is watched
+	WATCH_TIME=600;
+	writeEnabled=False;
 
 	def __init__(self,ip,port,regulatorAddress,interfaceAddress,boilerTimezone='',syncTime=False):
+		self.settingRequests=queue.Queue();
+		self.pending=None;
+		self.watched=None;
+		self.writeStatus='Aucune';
+		self.extra=dict();
 		super().__init__(ip,port,0,interfaceAddress,boilerTimezone,syncTime)
+
+	def initAttributes(self):
+		super().initAttributes();
+		#optional values, by topic
+		self.extra=dict();
 
 	#value of a register, None if it has not been received or if the regulator declares it unused
 	def reg(self,address):
@@ -40,6 +57,115 @@ class DiematicDeltaPanel(Diematic):
 		if (value is None) or (value==0xFFFF):
 			return(None);
 		return((value & 0xFF) if address in BYTE_REGISTERS else value);
+
+	def refreshExtra(self):
+		states={state:[] for state in (DeltaRegisters.OK,DeltaRegisters.DOUBT,DeltaRegisters.EMPTY,DeltaRegisters.RANGE,DeltaRegisters.MISSING)};
+		for register,(label,kind,low,high,unit,note) in DeltaRegisters.TABLE.items():
+			raw=self.registers.get(register);
+			value,state=DeltaRegisters.decode(register,raw);
+			states[state].append(register);
+			infos={'registre':register,'etat':state};
+			if raw is not None:
+				infos.update({'brut':raw,'hexa':f'0x{raw:04X}'});
+			if note is not None:
+				infos['note']=note;
+			#"None" is the unknown state of a Home Assistant MQTT sensor
+			self.extra[f'registre/{register:03d}']='None' if value is None else value;
+			self.extra[f'registre/{register:03d}/infos']=json.dumps(infos,ensure_ascii=False);
+		self.extra['registres']=str(len(DeltaRegisters.TABLE)-len(states[DeltaRegisters.MISSING]));
+		self.extra['registres/bilan']=json.dumps({state:DeltaRegisters.ranges(registers) for state,registers in states.items()},ensure_ascii=False);
+		today=self.reg(DDREGISTER.JOUR_SEMAINE);
+		for key,(start,label) in DeltaRegisters.SCHEDULES.items():
+			words=[self.registers.get(start+i) for i in range(21)];
+			if None in words:
+				continue;
+			week={day:DeltaRegisters.schedule(words[3*i:3*i+3]) for i,day in enumerate(DeltaRegisters.DAYS)};
+			self.extra['horaires/'+key+'/semaine']=json.dumps(week,ensure_ascii=False);
+			self.extra['horaires/'+key]=week[DeltaRegisters.DAYS[today-1]] if today in range(1,8) else '';
+		for key,setting in DeltaRegisters.SETTINGS.items():
+			self.extra['reglage/'+key]=self.settingText(setting,self.registers.get(setting[0]));
+
+	def settingText(self,setting,raw):
+		if (raw is None) or (raw==0xFFFF):
+			return('');
+		return(f'{(self.float10(raw) if setting[6] else (raw & 0xFF)/10):.1f}');
+
+	#called by the MQTT thread
+	def requestSetting(self,key,text):
+		self.settingRequests.put((key,text));
+
+	def writeReport(self,text):
+		self.writeStatus=text;
+		self.logger.warning('Ecriture : '+text);
+
+	def startSetting(self,key,text):
+		setting=DeltaRegisters.SETTINGS.get(key);
+		if setting is None:
+			return(self.writeReport('réglage inconnu '+key));
+		address,label,low,high,step,scale,unit=setting;
+		if not self.writeEnabled:
+			return(self.writeReport(label+' refusé : écriture désactivée dans la configuration'));
+		try:
+			value=float(text);
+		except ValueError:
+			return(self.writeReport(label+' refusé : valeur illisible'));
+		if not (low<=value<=high):
+			return(self.writeReport(f'{label} refusé : {value} hors des limites {low} à {high}'));
+		if abs(value/step-round(value/step))>0.001:
+			return(self.writeReport(f'{label} refusé : {value} n\'est pas un multiple de {step}'));
+		old=self.registers.get(address);
+		if (not self.availability) or (old is None) or (old==0xFFFF):
+			return(self.writeReport(label+' refusé : valeur actuelle non lue sur la chaudière'));
+		raw=round(value*scale);
+		#the boiler shall be able to reach the temperature used to load the hot water tank
+		maximum,loading=self.reg(71),self.reg(121);
+		if ((address==71) and (loading is not None) and (raw<loading)) or ((address==121) and (maximum is not None) and (raw>maximum)):
+			return(self.writeReport(label+' refusé : la chaudière maxi doit rester au moins égale à la température en charge ECS'));
+		if raw==old:
+			return(self.writeReport(f'{label} : déjà à {value:.1f}'));
+		before=self.settingText(setting,old);
+		self.pending={'address':address,'raw':raw,'label':label,'before':before,'after':f'{value:.1f}','time':time.time()};
+		self.watched=None;
+		self.modBusInterface.overridesSent=0;
+		self.modBusInterface.overrides={address:raw};
+		self.writeReport(f'{label} : {before} vers {value:.1f}, en attente de la chaudière');
+
+	def endSetting(self,text):
+		self.modBusInterface.overrides=dict();
+		p=self.pending;
+		self.pending=None;
+		self.writeReport(f"{p['label']} : {p['before']} vers {p['after']}, {text}");
+
+	#follow the setting in progress with the values just sent by the boiler
+	def followSetting(self,data):
+		if self.pending is not None:
+			p=self.pending;
+			sent=self.modBusInterface.overridesSent;
+			if p['address'] in data:
+				if (data[p['address']]==p['raw']) and sent:
+					self.endSetting('confirmé par la chaudière');
+					self.watched={**p,'time':time.time()};
+				elif sent>=self.WRITE_ATTEMPTS:
+					self.endSetting(f'REFUSE par la chaudière après {sent} essais (code AUTEL {self.reg(101)})');
+		elif (self.watched is not None) and (self.watched['address'] in data) and (data[self.watched['address']]!=self.watched['raw']):
+			self.writeReport(f"{self.watched['label']} : la chaudière n'est plus à {self.watched['after']}");
+			self.watched=None;
+
+	def runSettings(self):
+		now=time.time();
+		if (self.pending is not None) and (now-self.pending['time']>self.WRITE_TIMEOUT):
+			sent=self.modBusInterface.overridesSent;
+			self.endSetting('abandonné, présenté '+str(sent)+' fois' if sent else "abandonné : la chaudière n'a pas relu ses réglages");
+		if (self.watched is not None) and (now-self.watched['time']>self.WATCH_TIME):
+			self.watched=None;
+		if self.pending is None:
+			try:
+				key,text=self.settingRequests.get_nowait();
+			except queue.Empty:
+				return;
+			self.startSetting(key,text);
+			if self.availability:
+				self.updateCallback();
 
 	def temperature(self,address):
 		value=self.reg(address);
@@ -137,6 +263,12 @@ class DiematicDeltaPanel(Diematic):
 			self._zoneCNightTargetTemp=self.temperature(DDREGISTER.CONS_NUIT_C);
 			self._zoneCAntiiceTargetTemp=self.temperature(DDREGISTER.CONS_ANTIGEL_C);
 
+		#a mistake in the optional values shall never stop the main ones
+		try:
+			self.refreshExtra();
+		except Exception as exc:
+			self.logger.exception(exc);
+
 		self.updateCallback();
 
 #modbus loop, shall run in a specific thread. Registers are received from the Diematic regulator
@@ -160,8 +292,10 @@ class DiematicDeltaPanel(Diematic):
 					if block not in knownBlocks:
 						knownBlocks.add(block);
 						self.logger.warning('Registres bruts : '+str(frame.data));
+					self.followSetting(frame.data);
 					self.refreshAttributes();
 
+				self.runSettings();
 				now=time.time();
 				if (now-lastData>self.VALIDITY_TIME) and self.availability:
 					self.logger.error('Plus de données de la chaudière depuis '+str(self.VALIDITY_TIME)+' s');

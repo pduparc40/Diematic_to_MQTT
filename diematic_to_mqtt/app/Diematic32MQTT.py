@@ -4,7 +4,7 @@
 import sys,signal,threading
 import configparser
 import logging, logging.config
-import DDModbus,Diematic3Panel,Diematic4Panel,DiematicDeltaPanel,Hassio
+import DDModbus,Diematic3Panel,Diematic4Panel,DiematicDeltaPanel,DeltaRegisters,Hassio
 import paho.mqtt.client as mqtt
 import json
 import time,datetime
@@ -41,7 +41,7 @@ class MessageBuffer:
 					#send message without trailing / on topic
 					if (topic!=''):
 						self.mqtt.publish(mqttTopicPrefix+'/'+topic,self.buffer[topic]['value'],1,True);
-						self.logger.info('Publish :'+mqttTopicPrefix+'/'+topic+' '+self.buffer[topic]['value'])
+						self.logger.log(logging.DEBUG if topic.startswith('registre') else logging.INFO,'Publish :'+mqttTopicPrefix+'/'+topic+' '+self.buffer[topic]['value'])
 					else:
 						self.mqtt.publish(mqttTopicPrefix,self.buffer[topic]['value'],1,True);
 						self.logger.info('Publish :'+mqttTopicPrefix+' '+self.buffer[topic]['value'])
@@ -120,6 +120,12 @@ def diematicPublish(self):
 	buffer.update('zoneC/nightTemp',floatValue(self.zoneCNightTargetTemp));
 	buffer.update('zoneC/antiiceTemp',floatValue(self.zoneCAntiiceTargetTemp));
 
+	#Diematic Delta only
+	if hassio.readOnly:
+		for topic,value in list(self.extra.items()):
+			buffer.update(topic,value);
+		buffer.update('ecriture/etat',self.writeStatus[:250]);
+
 	#send MQTT messages
 	buffer.send();
 
@@ -150,6 +156,14 @@ def haSendDiscoveryMessages():
 			hassio.addBinarySensor('burner_alarm',"Alarme Bruleur",'problem','burnerAlarm',"1","0");
 			hassio.addSensor('sensor_faults',"Code Défaut Sondes",None,'sensorFaults',None,None);
 			hassio.addSensor('zone_A_target_temp',"Température Calculée Zone A",'temperature','zoneA/targetTemp',None,"°C");
+			for register,(label,kind,low,high,unit,note) in DeltaRegisters.TABLE.items():
+				hassio.addSensor(f'r{register:03d}',f'R{register:03d} {label}','temperature' if unit=='°C' else None,f'registre/{register:03d}',None,unit,'diagnostic',f'registre/{register:03d}/infos');
+			for key,(start,label) in DeltaRegisters.SCHEDULES.items():
+				hassio.addSensor('horaires_'+key,label,None,'horaires/'+key,None,None,'diagnostic','horaires/'+key+'/semaine');
+			hassio.addSensor('registres',"Registres Reçus",None,'registres',None,None,'diagnostic','registres/bilan');
+			hassio.addSensor('ecriture',"Dernière Ecriture",None,'ecriture/etat',None,None,'diagnostic');
+			for key,(address,label,low,high,step,scale,unit) in DeltaRegisters.SETTINGS.items():
+				hassio.addSetting('reglage_'+key,label,'reglage/'+key,low,high,step,unit,panel.writeEnabled);
 		else:
 			hassio.addSensor('type',"Type",None,'type',None,None);
 			hassio.addSensor('return_temp',"Température Retour",'temperature','returnTemp',None,"°C");
@@ -208,6 +222,8 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
 	if not hassio.readOnly:
 		client.subscribe(mqttTopicPrefix+'/+/+/set',2);
 		client.subscribe(mqttTopicPrefix+'/date/set',2);
+	elif panel.writeEnabled:
+		client.subscribe(mqttTopicPrefix+'/reglage/+/set',2);
 	if hassioDiscoveryEnable:
 		client.subscribe(hassioDiscoveryPrefix+'/status',2);
 		#entities are created right now, without waiting for a Home Assistant restart
@@ -291,6 +307,11 @@ def dateSet(client, userdata, message):
 def paramSet(client, userdata, message):
 	try:
 		logger.debug('MQTT msg received :'+message.topic+' '+str(message.payload));
+		if hassio.readOnly:
+			#a retained message is an old request
+			if message.topic.startswith(mqttTopicPrefix+'/reglage/') and not message.retain:
+				panel.requestSetting(message.topic.split('/')[-2],message.payload.decode());
+			return;
 		if (message.topic[-8:]=='Temp/set'):
 			tempSet(client, userdata, message);
 		elif (message.topic[-8:]=='mode/set'):
@@ -377,6 +398,11 @@ if __name__ == '__main__':
 		panel.forceCircuitA=config.getboolean('Boiler','enable_circuit_A',fallback=False);
 		panel.forceCircuitB=config.getboolean('Boiler','enable_circuit_B',fallback=False);
 		panel.forceCircuitC=config.getboolean('Boiler','enable_circuit_C',fallback=False);
+
+		#settings can be written on a Diematic Delta only if it is requested
+		if (regulatorType=='DiematicDelta'):
+			panel.writeEnabled=config.getboolean('Boiler','writeEnabled',fallback=False);
+			logger.critical('Ecriture vers la chaudière : '+('ACTIVEE' if panel.writeEnabled else 'désactivée'));
 
 		#init mqtt brooker
 		if 'CallbackAPIVersion' in dir(mqtt):

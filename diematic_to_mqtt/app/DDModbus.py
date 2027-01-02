@@ -115,6 +115,7 @@ class DDModbus:
 	SLAVE_RX_TIMEOUT=0.5;
 	MASTER_RX_TIMEOUT=2.5;
 	ANSWER_DELAY=0.02;
+	OVERRIDE_MAX_AGE=10; #never change a value inside an older copy of the boiler registers
 	READ_ANALOG_HOLDING_REGISTERS=0x03;
 	WRITE_MULTIPLE_REGISTERS=0x10;
 	
@@ -139,6 +140,10 @@ class DDModbus:
 		self.rxBytes=0;
 		self.rxAddresses=dict();
 		self.blocks=dict();
+		self.blockTimes=dict();
+		#values to give to the boiler instead of its own ones, when it reads its registers again
+		self.overrides=dict();
+		self.overridesSent=0;
 		
 	#an empty reception means that the gateway has closed the connection: stop, the add-on launcher will restart
 	def receive(self):
@@ -206,10 +211,19 @@ class DDModbus:
 		block=(frame.regAddress,frame.regNb);
 		if (frame.modbusFunctionCode==DDModbus.WRITE_MULTIPLE_REGISTERS):
 			self.blocks[block]=raw[6:-2];
+			self.blockTimes[block]=time.time();
 			tx=bytearray(raw[0:6]);
 		elif (block in self.blocks) and self.RESPOND_TO_READ_REQUESTS:
-			#give back to the boiler the values that it has written, without any change
-			tx=bytearray(raw[0:2])+self.blocks[block];
+			#give back to the boiler the values that it has written, without any change except a requested setting
+			values=bytearray(self.blocks[block]);
+			if self.overrides and (time.time()-self.blockTimes[block]<self.OVERRIDE_MAX_AGE):
+				for register,value in self.overrides.items():
+					index=register-frame.regAddress;
+					if (0<=index<frame.regNb):
+						values[1+2*index:3+2*index]=value.to_bytes(2,'big');
+						self.overridesSent+=1;
+						self.logger.warning('Ecriture : registre '+str(register)+' = '+str(value)+' présenté à la chaudière');
+			tx=bytearray(raw[0:2])+values;
 		else:
 			self.logger.debug('Read request without known values, no answer');
 			return;

@@ -56,6 +56,7 @@ def write_configuration(o, mqtt):
         "regulatorType": o["regulateur"],
         "timezone": o["timezone"],
         "timeSync": o["time_sync"],
+        "writeEnabled": o.get("autoriser_ecriture", False),
         "period": o["period"],
         "enable_circuit_A": o["enable_circuit_a"],
         "enable_circuit_B": o["enable_circuit_b"],
